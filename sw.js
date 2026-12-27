@@ -12,7 +12,7 @@ self.addEventListener("fetch", (e) => {
 self.addEventListener("push", (e) => {
   let m = {}; try { m = e.data.json(); } catch {}
   e.waitUntil(Promise.all([
-    self.registration.showNotification(m.title ?? "Pi Inbox", { body: m.body ?? "有新消息", tag: m.n, icon: "icon-192.png", data: m.n }),
+    self.registration.showNotification(m.title ?? "Pi Inbox", { body: m.body ?? "有新消息", icon: "icon-192.png", data: m.n }),
     self.navigator.setAppBadge?.().catch(() => {}),
     clients.matchAll({ type: "window" }).then((all) => all.forEach((c) => c.postMessage({ refresh: true }))),
   ]));

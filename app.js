@@ -117,7 +117,8 @@ async function send() {
       added(n, await post(() => api("POST", repo(`/issues/${n}/comments`), { body: text }), async () => (await api("GET", repo(`/issues/${n}/comments?per_page=20&order=desc`))).find((c) => c.id > known && c.body.trim() === text)));
     } else {
       const [first, ...rest] = text.split("\n"), title = first.slice(0, 180), body = (first.length > 180 ? first + "\n" : "") + rest.join("\n").trim(), [owner, name] = conf.repo.split("/");
-      const issue = await post(() => api("POST", `/repos/${owner}/issues`, { repo: name, title, body, ...(target() ? { labels: target() } : {}) }), async (since) => (await api("GET", repo("/issues?state=all&sort=created&direction=desc&per_page=10"))).find((i) => i.title === title && Date.parse(i.created_at) > since));
+      const to = target(), issue = await post(() => api("POST", `/repos/${owner}/issues`, { repo: name, title, body, ...(to && { labels: to }) }), async (since) => (await api("GET", repo("/issues?state=all&sort=created&direction=desc&per_page=10"))).find((i) => i.title === title && Date.parse(i.created_at) > since));
+      if (to && !issue.labels?.length) issue.labels = [{ name: to }]; // Gitee leaves them out of its answer
       issues.unshift(issue); changes++; next = issue.number;
     }
   } catch (e) {
@@ -164,7 +165,8 @@ function inline(text) {
   }
   return [...out, text.slice(at)];
 }
-/** The part of Markdown that agents actually use: code blocks, headings, lists, tables, paragraphs. */
+const LIST = /^(\s*)([-*•]|\d+[.)、])\s+(.*)$/;
+/** The part of Markdown that agents actually use: code blocks, headings, lists, tables, quotes, paragraphs. */
 function markdown(text) {
   const out = [], lines = text.split("\n");
   for (let i = 0; i < lines.length; ) {
@@ -175,9 +177,18 @@ function markdown(text) {
     else if (/^\s*\|.*\|\s*$/.test(line)) {
       const rows = []; for (; i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i]); i++) if (!/^[\s|:-]+$/.test(lines[i])) rows.push(lines[i].trim().slice(1, -1).split("|"));
       out.push(h("div.scroll", null, h("table", null, rows.map((r, k) => h("tr", null, r.map((c) => h(k ? "td" : "th", null, inline(c.trim()))))))));
-    } else if (/^\s*([-*•]|\d+[.)、])\s+/.test(line)) {
-      const items = [], ordered = /^\s*\d/.test(line), start = parseInt(line.trim(), 10); for (; i < lines.length && /^\s*([-*•]|\d+[.)、])\s+/.test(lines[i]); i++) items.push(h("li", null, inline(lines[i].replace(/^\s*([-*•]|\d+[.)、])\s+/, ""))));
-      out.push(ordered ? h("ol", { start }, items) : h("ul", null, items));
+    } else if (/^\s*([-*_])\s*(\1\s*){2,}$/.test(line)) { out.push(h("hr")); i++; }
+    else if (/^\s*>/.test(line)) { const q = []; for (; /^\s*>/.test(lines[i] ?? ""); i++) q.push(lines[i].replace(/^\s*>\s?/, "")); out.push(h("blockquote", null, markdown(q.join("\n")))); }
+    else if (LIST.test(line)) { // markers and nesting stay as they were written
+      const items = [];
+      for (; i < lines.length; i++) {
+        const m = lines[i].match(LIST);
+        if (m) items.push({ indent: m[1].replace(/\t/g, "    ").length, mark: /\d/.test(m[2]) ? m[2] : "•", text: [inline(m[3])] });
+        else if (/^\s{2,}[^\s`]/.test(lines[i])) items.at(-1).text.push(h("br"), inline(lines[i].trim()));
+        else break;
+      }
+      const left = Math.min(...items.map((x) => x.indent));
+      out.push(h("ul", null, items.map((x) => h("li", { style: `margin-left:${Math.min(x.indent - left, 8) * 7}px` }, h("i", null, x.mark), h("div", null, x.text)))));
     } else {
       const p = []; for (; i < lines.length && lines[i].trim() && !/^\s*(```|#{1,6}\s|\||[-*•]\s|\d+[.)、]\s)/.test(lines[i]); i++) p.push(p.length ? h("br") : null, inline(lines[i]));
       if (!p.length) p.push(inline(lines[i++]));
@@ -339,9 +350,13 @@ function fit() {
 }
 visualViewport?.addEventListener("resize", fit); visualViewport?.addEventListener("scroll", fit);
 addEventListener("hashchange", route);
-document.addEventListener("visibilitychange", () => { if (document.hidden) return clearTimeout(timer); navigator.clearAppBadge?.().catch(() => {}); load(); });
+/** The app is open, so its notifications have done their job. */
+function tidy() {
+  navigator.clearAppBadge?.().catch(() => {});
+  navigator.serviceWorker?.getRegistration().then((r) => r?.getNotifications?.()).then((l) => l?.forEach((x) => x.close())).catch(() => {});
+}
+document.addEventListener("visibilitychange", () => { if (document.hidden) return clearTimeout(timer); tidy(); load(); });
 addEventListener("online", load);
 navigator.serviceWorker?.register("sw.js").catch(() => {});
 navigator.serviceWorker?.addEventListener("message", (e) => { if (e.data.open) location.hash = `#/${e.data.open}`; load(); });
-navigator.clearAppBadge?.().catch(() => {});
-fit(); route(); if (!loading) load();
+tidy(); fit(); route(); if (!loading) load();
