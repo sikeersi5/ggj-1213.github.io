@@ -22,6 +22,7 @@ self.addEventListener("notificationclick", (e) => {
   const n = e.notification.data, url = new URL(n ? `./#/${n}` : "./", self.registration.scope).href;
   e.waitUntil(clients.matchAll({ type: "window", includeUncontrolled: true }).then(async ([c]) => {
     if (!c) return clients.openWindow(url);
-    await c.focus(); c.postMessage({ open: n });
+    c.postMessage({ open: n }); // first, because focus() may be refused
+    await c.focus();
   }));
 });
