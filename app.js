@@ -166,6 +166,7 @@ function inline(text) {
   return [...out, text.slice(at)];
 }
 const LIST = /^(\s*)([-*•]|\d+[.)、])\s+(.*)$/;
+const TABLE = /^\s*(\|.*\||\+[-=+]+\+)\s*$/; // also the kind drawn with +---+
 /** The part of Markdown that agents actually use: code blocks, headings, lists, tables, quotes, paragraphs. */
 function markdown(text) {
   const out = [], lines = text.split("\n");
@@ -174,8 +175,8 @@ function markdown(text) {
     if (/^\s*```/.test(line)) { const code = []; while (++i < lines.length && !/^\s*```/.test(lines[i])) code.push(lines[i]); i++; out.push(h("pre", null, h("code", null, code.join("\n")))); }
     else if (!line.trim()) i++;
     else if (/^#{1,6}\s/.test(line)) { out.push(h("h3", null, inline(line.replace(/^#+\s*/, "")))); i++; }
-    else if (/^\s*\|.*\|\s*$/.test(line)) {
-      const rows = []; for (; i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i]); i++) if (!/^[\s|:-]+$/.test(lines[i])) rows.push(lines[i].trim().slice(1, -1).split("|"));
+    else if (TABLE.test(line)) {
+      const rows = []; for (; i < lines.length && TABLE.test(lines[i]); i++) if (!/^[\s|:+=-]+$/.test(lines[i])) rows.push(lines[i].trim().slice(1, -1).split("|"));
       out.push(h("div.scroll", null, h("table", null, rows.map((r, k) => h("tr", null, r.map((c) => h(k ? "td" : "th", null, inline(c.trim()))))))));
     } else if (/^\s*([-*_])\s*(\1\s*){2,}$/.test(line)) { out.push(h("hr")); i++; }
     else if (/^\s*>/.test(line)) { const q = []; for (; /^\s*>/.test(lines[i] ?? ""); i++) q.push(lines[i].replace(/^\s*>\s?/, "")); out.push(h("blockquote", null, markdown(q.join("\n")))); }
@@ -190,7 +191,7 @@ function markdown(text) {
       const left = Math.min(...items.map((x) => x.indent));
       out.push(h("ul", null, items.map((x) => h("li", { style: `margin-left:${Math.min(x.indent - left, 8) * 7}px` }, h("i", null, x.mark), h("div", null, x.text)))));
     } else {
-      const p = []; for (; i < lines.length && lines[i].trim() && !/^\s*(```|#{1,6}\s|\||[-*•]\s|\d+[.)、]\s)/.test(lines[i]); i++) p.push(p.length ? h("br") : null, inline(lines[i]));
+      const p = []; for (; i < lines.length && lines[i].trim() && !/^\s*(```|#{1,6}\s|\||\+[-=+]+\+\s*$|[-*•]\s|\d+[.)、]\s)/.test(lines[i]); i++) p.push(p.length ? h("br") : null, inline(lines[i]));
       if (!p.length) p.push(inline(lines[i++]));
       out.push(h("div", null, p));
     }
