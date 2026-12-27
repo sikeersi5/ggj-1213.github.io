@@ -61,7 +61,7 @@ async function load() {
   loading = true; again = false;
   const now = Date.now(), n = thread.n, before = changes;
   try {
-    const jobs = [api("GET", repo("/issues?state=all&sort=updated&direction=desc&per_page=50")), api("GET", repo("/issues/comments?sort=created&direction=desc&per_page=100"))];
+    const jobs = [api("GET", repo("/issues?state=open&sort=updated&direction=desc&per_page=50")), api("GET", repo("/issues/comments?sort=created&direction=desc&per_page=100"))];
     if (n) jobs.push(api("GET", repo(`/issues/${n}/comments?per_page=100&order=desc`)), issues.find((i) => i.number === n) ? null : api("GET", repo(`/issues/${n}`)));
     const [list, comments, own, issue] = await Promise.all(jobs);
     if (before === changes) {
