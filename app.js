@@ -45,33 +45,35 @@ function parse(body) {
   return { state: icon ? STATES[icon] : "old", text: icon ? rest.slice(icon.length).trim() : rest };
 }
 const json = (body) => { try { return JSON.parse(body.trim().slice(MARK.length)); } catch { return {}; } };
-const machineOf = (issue) => (issue.labels?.some((l) => l.name === ALL) ? ALL : issue.labels?.[0]?.name);
+/** The computers a task is for: [ALL], or the names among its labels. */
+const machinesOf = (issue) => { const names = (issue.labels ?? []).map((l) => l.name), known = names.filter((n) => machines.some((m) => m.name === n)); return names.includes(ALL) ? [ALL] : known.length ? known : names; };
+const several = (issue) => { const to = machinesOf(issue); return to.length > 1 || to[0] === ALL; };
 const online = (name) => { const m = machines.find((x) => x.name === name); return m ? Date.now() - m.at < ONLINE : undefined; };
 /** The latest thing said in an issue. Issues without comments are still waiting. */
 function lastOf(issue) {
   const c = (thread.n === issue.number && thread.list?.at(-1)) || feed.find((c) => c.target?.issue?.number === issue.number);
   if (c) {
-    const last = { ...parse(c.body), id: c.id, at: Date.parse(c.created_at) }, s = last.me || machineOf(issue) !== ALL ? [] : Object.values(answers(issue));
+    const last = { ...parse(c.body), id: c.id, at: Date.parse(c.created_at) }, s = last.me || !several(issue) ? [] : Object.values(answers(issue));
     if (s.length) last.state = s.includes("ask") ? "ask" : s.some((x) => x === "wait" || x === "progress") ? "progress" : s.includes("failed") ? "failed" : "done";
     return last;
   }
   return issue.comments ? { state: "old", text: "", id: 0, at: Date.parse(issue.updated_at) } : { me: true, text: issue.body ?? "", id: 0, at: Date.parse(issue.created_at) };
 }
-/** A task for every computer: how far each one is since the user last said something. Their replies start with 【name】. */
+/** A task for several computers: how far each of them is since the user last said something. Their replies start with 【name】. */
 function answers(issue) {
-  const said = (thread.n === issue.number && thread.list) || feed.filter((c) => c.target?.issue?.number === issue.number).reverse(), out = {};
+  const said = (thread.n === issue.number && thread.list) || feed.filter((c) => c.target?.issue?.number === issue.number).reverse(), to = machinesOf(issue), ours = (name) => to[0] === ALL || to.includes(name), out = {};
   for (const c of said) {
     const m = parse(c.body), who = !m.me && m.text.match(/^【(.+?)】/)?.[1];
-    if (m.me) for (const k in out) delete out[k]; else if (who) out[who] = m.state;
+    if (m.me) for (const k in out) delete out[k]; else if (who && ours(who)) out[who] = m.state;
   }
-  if (said.length && Date.now() - Date.parse(said.at(-1).created_at) < 3 * 3600e3) for (const m of machines) if (online(m.name)) out[m.name] ??= "wait"; // later on it is not coming any more
+  if (said.length && Date.now() - Date.parse(said.at(-1).created_at) < 3 * 3600e3) for (const m of machines) if (ours(m.name) && online(m.name)) out[m.name] ??= "wait"; // later on it is not coming any more
   return out;
 }
 /** Which computer wrote a reply: the 【name】 in front of it, otherwise the label of the task. Returns [name, text without the name]. */
 function signed(issue, text) {
-  const m = text.match(/^【(.+?)】\s*/), names = (issue.labels ?? []).map((l) => l.name), known = names.filter((n) => machines.some((x) => x.name === n));
+  const m = text.match(/^【(.+?)】\s*/), names = (issue.labels ?? []).map((l) => l.name);
   if (m && (names.includes(ALL) || names.includes(m[1]) || machines.some((x) => x.name === m[1]))) return [m[1], text.slice(m[0].length)];
-  return [(known.length ? known : names).join(" / ") || "电脑", text]; // several labels and no name in front: it was one of these
+  return [machinesOf(issue).join(" / ") || "电脑", text]; // several labels and no name in front: it was one of these
 }
 const stateOf = (last) => (last.me ? "wait" : last.state);
 
@@ -137,8 +139,8 @@ async function send() {
       added(n, await post(() => api("POST", repo(`/issues/${n}/comments`), { body: text }), async () => (await api("GET", repo(`/issues/${n}/comments?per_page=20&order=desc`))).find((c) => c.id > known && c.body.trim() === text)));
     } else {
       const [first, ...rest] = text.split("\n"), title = first.slice(0, 180), body = (first.length > 180 ? first + "\n" : "") + rest.join("\n").trim(), [owner, name] = conf.repo.split("/");
-      const to = target(), issue = await post(() => api("POST", `/repos/${owner}/issues`, { repo: name, title, body, ...(to && { labels: to }) }), async (since) => (await api("GET", repo("/issues?state=all&sort=created&direction=desc&per_page=10"))).find((i) => i.title === title && Date.parse(i.created_at) > since));
-      if (to && !issue.labels?.length) issue.labels = [{ name: to }]; // Gitee leaves them out of its answer
+      const to = target(), issue = await post(() => api("POST", `/repos/${owner}/issues`, { repo: name, title, body, ...(to.length && { labels: to.join(",") }) }), async (since) => (await api("GET", repo("/issues?state=all&sort=created&direction=desc&per_page=10"))).find((i) => i.title === title && Date.parse(i.created_at) > since));
+      if (!issue.labels?.length) issue.labels = to.map((name) => ({ name })); // Gitee leaves them out of its answer
       issues.unshift(issue); changes++; next = issue.number;
     }
   } catch (e) {
@@ -163,8 +165,20 @@ async function stop() {
   busy = false; render(true); plan();
 }
 const fail = (text) => { error = text; render(); };
-/** The computer a new task goes to: the last choice, otherwise the first one that is awake. */
-const target = () => { if (toAll) return ALL; const names = machines.map((m) => m.name), last = store.get("target"); return names.includes(last) ? last : names.find(online) ?? names[0]; };
+/** Every box ticked is the same as ALL. With a single computer there is nothing to tell apart. */
+const every = (names) => machines.length > 1 && names.length === machines.length;
+/** The labels of a new task: the computers ticked last, otherwise the first one that is awake; [ALL] for every computer. */
+function target() {
+  const names = machines.map((m) => m.name), last = [store.get("target") ?? []].flat(), ticked = names.filter((n) => last.includes(n)); // older versions kept a single name
+  return toAll || every(ticked) ? [ALL] : ticked.length ? ticked : [names.find(online) ?? names[0]].filter(Boolean);
+}
+/** Ticks a computer or takes the tick away. ALL counts as no ticks, and is not remembered. */
+function tick(name) {
+  const old = target().filter((n) => n !== ALL), now = old.includes(name) ? old.filter((n) => n !== name) : [...old, name];
+  toAll = every(now);
+  if (!toAll) store.set("target", now);
+  render();
+}
 
 // ───────────── text ─────────────
 const when = (t) => {
@@ -243,21 +257,21 @@ function render(toEnd) {
 function list() {
   const tip = !store.get("push") && !store.get("noPush") && vapid && canPush() && h("div.tip", null, h("span", null, "做完了通知你？"), h("button.stop", { onclick: () => { store.set("noPush", 1); render(); }, style: "color:var(--dim)" }, "不用"), h("button.chip", { onclick: enablePush, ariaPressed: "true" }, "开启提醒"));
   const rows = issues.map((i) => {
-    const last = lastOf(i), state = stateOf(last), who = machineOf(i), fresh = !last.me && last.state !== "progress" && last.id > (read[i.number] ?? store.get("start", 0));
+    const last = lastOf(i), state = stateOf(last), who = machinesOf(i).join("、"), fresh = !last.me && last.state !== "progress" && last.id > (read[i.number] ?? store.get("start", 0));
     return h("button.row" + (fresh ? ".new" : ""), { onclick: () => (location.hash = `#/${i.number}`) }, h(`i.dot.${state}`), h("div.body", null,
       h("div.top", null, h("b", null, i.title), h("time", null, when(last.at))),
       h("div.last", null, [who, last.me ? LABELS.wait : (last.state === "done" || last.state === "old" ? "" : LABELS[last.state] + "　") + plain(last.text)].filter(Boolean).join(" · "))));
   });
-  const away = machines.filter((m) => !online(m.name)).length;
+  const to = target(), all = to[0] === ALL, away = machines.filter((m) => (all || to.includes(m.name)) && !online(m.name)).length;
   return [
     h("header", null, h("h1", null, "Pi Inbox"), h("button.icon", { onclick: () => (location.hash = "#/set"), ariaLabel: "设置" }, svg(ICONS.gear))),
     error && h("div.bar", { role: "status" }, error),
     h("main", null, tip, rows.length ? h("div.list", null, rows) : h("p.empty", null, loaded ? "还没有任务。\n在下面写一句话，发给电脑上的 pi。" : "正在读取…")),
-    footer("新任务，第一行是标题", h("div.chips", { role: "group", ariaLabel: "发给哪台电脑" }, machines.map((m) => h("button.chip", { ariaPressed: String(m.name === target()), onclick: () => { toAll = false; store.set("target", m.name); render(); } }, h("i" + (online(m.name) ? ".on" : "")), m.name)), machines.length > 0 && h("button.chip", { ariaPressed: String(toAll), onclick: () => { toAll = true; render(); } }, ALL), toAll && away > 0 && h("span.live", null, `${away} 台不在线，开机后会执行`), target() && online(target()) === false && h("span.live", null, `不在线，开机后会执行`))),
+    footer("新任务，第一行是标题", h("div.chips", { role: "group", ariaLabel: "发给哪些电脑" }, machines.map((m) => h("button.chip", { ariaPressed: String(to.includes(m.name)), onclick: () => tick(m.name) }, h("i" + (online(m.name) ? ".on" : "")), m.name)), machines.length > 0 && h("button.chip", { ariaPressed: String(all), onclick: () => { toAll = !all; render(); } }, ALL), away > 0 && h("span.live", null, `${away} 台不在线，开机后会执行`))),
   ];
 }
 function chat() {
-  const i = thread.issue, last = i && lastOf(i), state = last && stateOf(last), who = i && machineOf(i), running = state === "wait" || state === "progress";
+  const i = thread.issue, last = i && lastOf(i), state = last && stateOf(last), who = i ? machinesOf(i) : [], running = state === "wait" || state === "progress";
   const items = [];
   if (i && thread.list) {
     let day = 0;
@@ -268,18 +282,18 @@ function chat() {
     if (last.id > (read[i.number] ?? 0)) { read[i.number] = last.id; store.set("read", read); }
   }
   return [
-    h("header", null, h("button.icon", { onclick: () => (location.hash = ""), ariaLabel: "返回" }, svg(ICONS.back)), h("div.names", null, h("b", null, i?.title ?? ""), h("span", null, [who, state && LABELS[state]].filter(Boolean).join(" · ")))),
+    h("header", null, h("button.icon", { onclick: () => (location.hash = ""), ariaLabel: "返回" }, svg(ICONS.back)), h("div.names", null, h("b", null, i?.title ?? ""), h("span", null, [who.join("、"), state && LABELS[state]].filter(Boolean).join(" · ")))),
     error && h("div.bar", { role: "status" }, error),
     h("main", null, items.length ? items : h("p.empty", null, "正在读取…")),
     footer(state === "ask" ? "回答它的问题" : running ? "补充说明" : "接着说"),
   ];
 }
 function waiting(who, state, last, issue) {
-  if (who === ALL) return state === "wait" ? "等各台电脑接收" : `${Object.entries(answers(issue)).filter(([, s]) => s === "wait" || s === "progress").map(([name]) => name).join("、")}还没做完`;
-  if (state === "progress") return `${who ?? "电脑"}正在处理`;
-  if (who && online(who) === false) return `${who}不在线，开机后会执行`;
-  const other = who && issues.find((x) => x.number !== thread.n && machineOf(x) === who && !lastOf(x).me && lastOf(x).state === "progress" && Date.now() - lastOf(x).at < 3 * 3600e3);
-  return other ? `排队中，${who}正在做“${other.title.slice(0, 12)}”` : Date.now() - last.at > 120e3 ? "还没人接，电脑可能没开或正在忙" : "等电脑接收";
+  if (state === "wait" && who.length && who.every((name) => online(name) === false)) return `${who.join("、")}不在线，开机后会执行`;
+  if (several(issue)) return state === "wait" ? "等各台电脑接收" : `${Object.entries(answers(issue)).filter(([, s]) => s === "wait" || s === "progress").map(([name]) => name).join("、")}还没做完`;
+  if (state === "progress") return `${who[0] ?? "电脑"}正在处理`;
+  const other = who.length && issues.find((x) => x.number !== thread.n && (several(x) ? answers(x)[who[0]] : machinesOf(x)[0] === who[0] && !lastOf(x).me && lastOf(x).state) === "progress" && Date.now() - lastOf(x).at < 3 * 3600e3);
+  return other ? `排队中，${who[0]}正在做“${other.title.slice(0, 12)}”` : Date.now() - last.at > 120e3 ? "还没人接，电脑可能没开或正在忙" : "等电脑接收";
 }
 function footer(hint, above) {
   const area = h("textarea", { rows: 1, placeholder: hint, ariaLabel: hint, enterKeyHint: "enter", oninput: () => { grow(area); drafts[location.hash.slice(2)] = area.value; store.set("drafts", drafts); $(".send").disabled = busy || !area.value.trim(); }, onkeydown: (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) send(); } });
