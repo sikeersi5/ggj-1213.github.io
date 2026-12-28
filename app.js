@@ -2,7 +2,7 @@
 "use strict";
 const API = "https://gitee.com/api/v5", MARK = "[pi]", BOARD = "piboard", REPO = "pi-inbox", ALL = "全部"; // ALL: the label that every computer takes
 const STATES = { "⏳": "progress", "✅": "done", "❓": "ask", "⚠️": "failed" };
-const LABELS = { wait: "等电脑接收", progress: "正在处理", done: "已完成", ask: "等你回答", failed: "没有完成", old: "已回复" };
+const LABELS = { wait: "等电脑接收", progress: "正在处理", done: "已完成", ask: "等你回答", failed: "没有完成", old: "已回复", closed: "已关闭" };
 const ONLINE = 12 * 60e3; // the computers report every 5 minutes
 
 const $ = (sel) => document.querySelector(sel);
@@ -19,10 +19,11 @@ function h(tag, props, ...children) {
   return el;
 }
 const svg = (d) => { const s = document.createElementNS("http://www.w3.org/2000/svg", "svg"), p = document.createElementNS(s.namespaceURI, "path"); s.setAttribute("viewBox", "0 0 24 24"); s.setAttribute("aria-hidden", "true"); p.setAttribute("d", d); s.append(p); return s; };
-const ICONS = { back: "M15 5l-7 7 7 7", gear: "M4 7h9M17 7h3M4 17h3M11 17h9M15 4.5v5M9 14.5v5", up: "M12 19V5M6 11l6-6 6 6" };
+const ICONS = { back: "M15 5l-7 7 7 7", gear: "M4 7h9M17 7h3M4 17h3M11 17h9M15 4.5v5M9 14.5v5", up: "M12 19V5M6 11l6-6 6 6", check: "M6 12.5l4 4 8-9" };
 
 let conf = store.get("conf"), issues = [], feed = [], machines = [], vapid, boardNo;
 let thread = { n: undefined, issue: undefined, list: undefined }, error = "", busy = false, timer, loading = false, loaded = false, again = false, changes = 0, asked = 0, sentAt = 0, toAll = false;
+let picked, unclosed = ""; // picked: the numbers ticked in the list while choosing what to close. unclosed: what could not be closed; unlike `error` it survives a refresh
 const read = store.get("read", {}), drafts = store.get("drafts", {});
 
 // ───────────── Gitee ─────────────
@@ -76,6 +77,7 @@ function signed(issue, text) {
   return [machinesOf(issue).join(" / ") || "电脑", text]; // several labels and no name in front: it was one of these
 }
 const stateOf = (last) => (last.me ? "wait" : last.state);
+const isClosed = (issue) => ["closed", "rejected"].includes(issue?.state);
 
 async function load() {
   if (!conf) return;
@@ -88,7 +90,7 @@ async function load() {
     const [list, comments, own, issue] = await Promise.all(jobs);
     if (before === changes) {
       issues = list.filter((i) => !i.labels?.some((l) => l.name === BOARD)); feed = comments; loaded = true;
-      if (n && thread.n === n) { thread.issue = issues.find((i) => i.number === n) ?? issue ?? thread.issue; thread.list = own.reverse(); }
+      if (n && thread.n === n) { const latest = issues.find((i) => i.number === n) ?? issue; again ||= !latest; thread.issue = latest ?? thread.issue; thread.list = own.reverse(); } // not among the open ones any more: ask for it by its number
     } else again = true; // something was sent meanwhile, so this answer is older than what is on the screen
     error = "";
     if (now - asked > 60e3) { render(); asked = now; await loadBoard(); }
@@ -110,7 +112,7 @@ async function loadBoard() {
 function plan() {
   clearTimeout(timer);
   if (document.hidden || !conf) return;
-  const now = thread.issue && ["wait", "progress"].includes(stateOf(lastOf(thread.issue)));
+  const now = thread.issue && !isClosed(thread.issue) && ["wait", "progress"].includes(stateOf(lastOf(thread.issue)));
   timer = setTimeout(load, now || Date.now() - sentAt < 600e3 ? 10e3 : 30e3);
 }
 
@@ -131,7 +133,7 @@ async function send() {
   const box = $("textarea"), text = box.value.trim(), n = thread.n;
   if (!text || busy) return;
   if (text.startsWith(MARK)) return fail("消息不能以 [pi] 开头，这是电脑回复的标记");
-  busy = true; $(".send").disabled = true;
+  busy = true; unclosed = ""; $(".send").disabled = true;
   let next = n;
   try {
     if (n) {
@@ -159,12 +161,33 @@ function added(n, c) {
 async function stop() {
   const n = thread.n;
   if (busy) return;
-  busy = true;
+  busy = true; unclosed = "";
   try { added(n, await api("POST", repo(`/issues/${n}/comments`), { body: "停" })); sentAt = Date.now(); }
   catch (e) { error = `没发出去：${e.message}`; }
   busy = false; render(true); plan();
 }
-const fail = (text) => { error = text; render(); };
+const fail = (text) => { error = text; unclosed = ""; render(); };
+/** Closes tasks one after the other, without asking. Those that fail stay in the list, and ticked. */
+async function close(list) {
+  if (busy || !list.length) return;
+  busy = true; unclosed = ""; render();
+  const [owner, name] = conf.repo.split("/"), left = []; let why;
+  const shut = (i) => api("PATCH", `/repos/${owner}/issues/${i.number}`, { repo: name, state: "closed" }); // with the repository in the path Gitee answers 404
+  for (const i of list) {
+    if (why?.offline) { left.push(i); continue; } // the others would only run into the same timeout
+    try {
+      await shut(i).catch((e) => { if (!e.offline) throw e; return shut(i); }); // closing twice does no harm
+      issues = issues.filter((x) => x.number !== i.number); changes++;
+      if (thread.n === i.number) { location.hash = ""; route(); } else render();
+    } catch (e) { why = e; left.push(i); }
+  }
+  busy = false;
+  if (left.length) unclosed = `没关掉${list.length > 1 ? ` ${left.length} 个` : ""}：${left.slice(0, 5).map((i) => `“${i.title.slice(0, 20)}”`).join("、")}${left.length > 5 ? " 等" : ""}（${why.message}）`;
+  if (picked) picked = left.length ? new Set(left.map((i) => i.number)) : undefined;
+  render(); load();
+}
+/** Starts choosing in the list, or ends it. */
+const pick = (on) => { picked = on ? new Set() : undefined; unclosed = ""; render(); };
 /** Every box ticked is the same as ALL. With a single computer there is nothing to tell apart. */
 const every = (names) => machines.length > 1 && names.length === machines.length;
 /** The labels of a new task: the computers ticked last, otherwise the first one that is awake; [ALL] for every computer. */
@@ -237,41 +260,51 @@ function markdown(text) {
 function render(toEnd) {
   const app = $("#app"), old = $("main"), box = $("textarea");
   const state = { top: old?.scrollTop ?? 0, end: old ? old.scrollHeight - old.scrollTop - old.clientHeight < 60 : true, typing: box && document.activeElement === box, value: box?.value, at: box?.selectionStart, screen: app.dataset.screen, chips: $(".chips")?.scrollLeft };
-  const name = location.hash.slice(2);
-  if (state.screen === (name || "list") && name !== "set" && conf && getSelection()?.toString() && !toEnd) return; // the user is copying text
+  const name = location.hash.slice(2), screen = name || (picked ? "pick" : "list");
+  if (state.screen === screen && name !== "set" && conf && getSelection()?.toString() && !toEnd) return; // the user is copying text
   if (!conf) return phone && !standalone && !store.get("inBrowser") ? guide(app) : login(app);
   if (name === "set") return settings(app);
-  const screen = name || "list", same = state.screen === screen;
-  const parts = name ? chat() : list();
-  if (same && state.typing) { // keep the keyboard open: replace everything but the text box
+  const same = state.screen === screen, inList = !name && ["list", "pick"].includes(state.screen);
+  const parts = name ? chat() : list(), off = parts.at(-1).querySelector("textarea")?.disabled;
+  if (same && state.typing && !off) { // keep the keyboard open: replace everything but the text box
     const footer = $("footer"); app.querySelectorAll(":scope > :not(footer)").forEach((e) => e.remove()); footer.before(...parts.slice(0, -1).filter(Boolean));
     const chips = $(".chips"), fresh = parts.at(-1).querySelector(".chips"); if (chips && fresh) chips.replaceWith(fresh);
     $(".send").disabled = busy || !box.value.trim(); box.placeholder = parts.at(-1).querySelector("textarea").placeholder;
   } else app.replaceChildren(...parts.filter(Boolean));
   app.dataset.screen = screen;
   const main = $("main"), area = $("textarea");
-  if (area !== box) { area.value = same && state.value !== undefined && !toEnd ? state.value : drafts[name] ?? ""; grow(area); }
+  if (area && area !== box) { area.value = off ? "" : same && box && !box.disabled && !toEnd ? state.value : drafts[name] ?? ""; grow(area); }
   if ($(".chips") && state.chips) $(".chips").scrollLeft = state.chips;
-  main.scrollTop = name && (toEnd || !same || state.end) ? main.scrollHeight : same ? state.top : 0;
+  main.scrollTop = name && (toEnd || !same || state.end) ? main.scrollHeight : same || inList ? state.top : 0;
 }
 function list() {
-  const tip = !store.get("push") && !store.get("noPush") && vapid && canPush() && h("div.tip", null, h("span", null, "做完了通知你？"), h("button.stop", { onclick: () => { store.set("noPush", 1); render(); }, style: "color:var(--dim)" }, "不用"), h("button.chip", { onclick: enablePush, ariaPressed: "true" }, "开启提醒"));
+  const tip = !picked && !store.get("push") && !store.get("noPush") && vapid && canPush() && h("div.tip", null, h("span", null, "做完了通知你？"), h("button.stop", { onclick: () => { store.set("noPush", 1); render(); }, style: "color:var(--dim)" }, "不用"), h("button.chip", { onclick: enablePush, ariaPressed: "true" }, "开启提醒"));
   const rows = issues.map((i) => {
     const last = lastOf(i), state = stateOf(last), who = machinesOf(i).join("、"), fresh = !last.me && last.state !== "progress" && last.id > (read[i.number] ?? store.get("start", 0));
-    return h("button.row" + (fresh ? ".new" : ""), { onclick: () => (location.hash = `#/${i.number}`) }, h(`i.dot.${state}`), h("div.body", null,
+    const flip = () => { picked.delete(i.number) || picked.add(i.number); render(); };
+    return h("button.row" + (fresh ? ".new" : ""), picked ? { onclick: flip, disabled: busy, ariaPressed: String(picked.has(i.number)) } : { onclick: () => (location.hash = `#/${i.number}`) }, picked && h("i.check", null, svg(ICONS.check)), h(`i.dot.${state}`), h("div.body", null,
       h("div.top", null, h("b", null, i.title), h("time", null, when(last.at))),
       h("div.last", null, [who, last.me ? LABELS.wait : (last.state === "done" || last.state === "old" ? "" : LABELS[last.state] + "　") + plain(last.text)].filter(Boolean).join(" · "))));
   });
+  const main = h("main", null, tip, rows.length ? h("div.list", null, rows) : h("p.empty", null, loaded ? "还没有任务。\n在下面写一句话，发给电脑上的 pi。" : "正在读取…"));
+  if (picked) {
+    const chosen = issues.filter((i) => picked.has(i.number));
+    return [
+      h("header", null, h("h1", null, chosen.length ? `已选 ${chosen.length} 个` : "选择任务"), h("button.act", { onclick: () => pick(false), disabled: busy }, "取消")),
+      bar(), main,
+      h("footer", null, h("button.big.red", { onclick: () => close(chosen), disabled: busy || !chosen.length }, busy ? "正在关闭…" : chosen.length ? `关闭 ${chosen.length} 个` : "关闭")),
+    ];
+  }
   const to = target(), all = to[0] === ALL, away = machines.filter((m) => (all || to.includes(m.name)) && !online(m.name)).length;
   return [
-    h("header", null, h("h1", null, "Pi Inbox"), h("button.icon", { onclick: () => (location.hash = "#/set"), ariaLabel: "设置" }, svg(ICONS.gear))),
-    error && h("div.bar", { role: "status" }, error),
-    h("main", null, tip, rows.length ? h("div.list", null, rows) : h("p.empty", null, loaded ? "还没有任务。\n在下面写一句话，发给电脑上的 pi。" : "正在读取…")),
+    h("header", null, h("h1", null, "Pi Inbox"), rows.length > 0 && h("button.act", { onclick: () => pick(true), disabled: busy }, "选择"), h("button.icon", { onclick: () => (location.hash = "#/set"), ariaLabel: "设置" }, svg(ICONS.gear))),
+    bar(), main,
     footer("新任务，第一行是标题", h("div.chips", { role: "group", ariaLabel: "发给哪些电脑" }, machines.map((m) => h("button.chip", { ariaPressed: String(to.includes(m.name)), onclick: () => tick(m.name) }, h("i" + (online(m.name) ? ".on" : "")), m.name)), machines.length > 0 && h("button.chip", { ariaPressed: String(all), onclick: () => { toAll = !all; render(); } }, ALL), away > 0 && h("span.live", null, `${away} 台不在线，开机后会执行`))),
   ];
 }
+const bar = () => (unclosed || error) && h("div.bar", { role: "status" }, unclosed || error);
 function chat() {
-  const i = thread.issue, last = i && lastOf(i), state = last && stateOf(last), who = i ? machinesOf(i) : [], running = state === "wait" || state === "progress";
+  const i = thread.issue, closed = isClosed(i), last = i && lastOf(i), state = closed ? "closed" : last && stateOf(last), who = i ? machinesOf(i) : [], running = state === "wait" || state === "progress";
   const items = [];
   if (i && thread.list) {
     let day = 0;
@@ -282,10 +315,10 @@ function chat() {
     if (last.id > (read[i.number] ?? 0)) { read[i.number] = last.id; store.set("read", read); }
   }
   return [
-    h("header", null, h("button.icon", { onclick: () => (location.hash = ""), ariaLabel: "返回" }, svg(ICONS.back)), h("div.names", null, h("b", null, i?.title ?? ""), h("span", null, [who.join("、"), state && LABELS[state]].filter(Boolean).join(" · ")))),
-    error && h("div.bar", { role: "status" }, error),
+    h("header", null, h("button.icon", { onclick: () => (location.hash = ""), ariaLabel: "返回" }, svg(ICONS.back)), h("div.names", null, h("b", null, i?.title ?? ""), h("span", null, [who.join("、"), state && LABELS[state]].filter(Boolean).join(" · "))), i && !closed && h("button.act.red", { onclick: () => close([i]), disabled: busy }, "关闭")),
+    bar(),
     h("main", null, items.length ? items : h("p.empty", null, "正在读取…")),
-    footer(state === "ask" ? "回答它的问题" : running ? "补充说明" : "接着说"),
+    footer(closed ? "已关闭，不能再回复" : state === "ask" ? "回答它的问题" : running ? "补充说明" : "接着说", null, closed),
   ];
 }
 function waiting(who, state, last, issue) {
@@ -295,9 +328,9 @@ function waiting(who, state, last, issue) {
   const other = who.length && issues.find((x) => x.number !== thread.n && (several(x) ? answers(x)[who[0]] : machinesOf(x)[0] === who[0] && !lastOf(x).me && lastOf(x).state) === "progress" && Date.now() - lastOf(x).at < 3 * 3600e3);
   return other ? `排队中，${who[0]}正在做“${other.title.slice(0, 12)}”` : Date.now() - last.at > 120e3 ? "还没人接，电脑可能没开或正在忙" : "等电脑接收";
 }
-function footer(hint, above) {
-  const area = h("textarea", { rows: 1, placeholder: hint, ariaLabel: hint, enterKeyHint: "enter", oninput: () => { grow(area); drafts[location.hash.slice(2)] = area.value; store.set("drafts", drafts); $(".send").disabled = busy || !area.value.trim(); }, onkeydown: (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) send(); } });
-  const button = h("button.send", { onclick: send, disabled: busy || !drafts[location.hash.slice(2)]?.trim(), ariaLabel: "发送", onpointerdown: (e) => e.preventDefault() }, svg(ICONS.up)); // keeps the keyboard open
+function footer(hint, above, off = false) {
+  const area = h("textarea", { rows: 1, disabled: off, placeholder: hint, ariaLabel: hint, enterKeyHint: "enter", oninput: () => { grow(area); drafts[location.hash.slice(2)] = area.value; store.set("drafts", drafts); $(".send").disabled = busy || !area.value.trim(); }, onkeydown: (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) send(); } });
+  const button = h("button.send", { onclick: send, disabled: off || busy || !drafts[location.hash.slice(2)]?.trim(), ariaLabel: "发送", onpointerdown: (e) => e.preventDefault() }, svg(ICONS.up)); // keeps the keyboard open
   return h("footer", null, above, h("div.write", null, area, button));
 }
 const grow = (a) => { a.style.height = "auto"; a.style.height = Math.min(a.scrollHeight + 2, 160) + "px"; };
@@ -372,7 +405,8 @@ async function disablePush(quiet) {
 // ───────────── start ─────────────
 function route() {
   const n = location.hash.slice(2), next = n && n !== "set" ? n : undefined, moved = next !== thread.n;
-  if (moved) { const issue = issues.find((i) => i.number === next); thread = { n: next, issue, list: issue && !issue.comments ? [] : undefined }; }
+  if (n) picked = undefined;
+  if (moved) { unclosed = ""; const issue = issues.find((i) => i.number === next); thread = { n: next, issue, list: issue && !issue.comments ? [] : undefined }; }
   render();
   if (moved && next) load();
 }
