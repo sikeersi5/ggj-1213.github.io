@@ -1,13 +1,20 @@
 // Keeps the page usable without the host, and shows the notifications.
-const CACHE = "pi-inbox-2", FILES = ["./", "app.js", "app.css", "manifest.webmanifest", "icon-180.png", "icon-192.png"];
+const CACHE = "pi-inbox-3", FILES = ["./", "app.js", "app.css", "manifest.webmanifest", "icon-180.png", "icon-192.png"];
 self.addEventListener("install", (e) => { self.skipWaiting(); e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES))); });
-self.addEventListener("activate", (e) => e.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => clients.claim())));
+self.addEventListener("activate", (e) => e.waitUntil(caches.keys()
+  .then((keys) => Promise.all(keys.filter((k) => k.startsWith("pi-inbox-") && k !== CACHE).map((k) => caches.delete(k)))) // only its own: other pages share this origin
+  .then(() => clients.claim())));
 self.addEventListener("fetch", (e) => {
-  const url = new URL(e.request.url);
-  if (e.request.method !== "GET" || url.origin !== location.origin) return;
-  const fresh = fetch(e.request, { cache: "no-cache" }).then(async (res) => { if (res.ok) await (await caches.open(CACHE)).put(e.request, res.clone()); return res; });
-  e.respondWith(caches.match(e.request, { ignoreSearch: true }).then((hit) => hit ?? fresh)); // at once from the phone; a new version is used the next time
-  e.waitUntil(fresh.catch(() => {}));
+  const url = new URL(e.request.url), base = new URL(self.registration.scope).pathname;
+  if (e.request.method !== "GET" || url.origin !== location.origin || !url.pathname.startsWith(base) || url.pathname.startsWith(base + "toeic/")) return;
+  e.respondWith((async () => { // the network first, so that a fix arrives at once; the copy on the phone when it fails or takes over 3 s
+    const c = await caches.open(CACHE), hit = await c.match(e.request, { ignoreSearch: true });
+    try {
+      const res = await fetch(e.request, { cache: "no-cache", signal: hit && AbortSignal.timeout?.(3000) });
+      if (res.ok && !url.search) await c.put(e.request, res.clone());
+      return res.ok ? res : hit ?? res;
+    } catch (err) { if (hit) return hit; throw err; }
+  })());
 });
 self.addEventListener("push", (e) => {
   let m = {}; try { m = e.data.json(); } catch {}

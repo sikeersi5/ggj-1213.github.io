@@ -37,7 +37,11 @@ async function api(method, path, body, token = conf.token) {
   if (!res.ok) throw Object.assign(new Error(res.status === 401 ? "令牌无效或已过期，请在设置里更换" : `Gitee 出错（${res.status}）${data?.message ? "：" + String(data.message).slice(0, 80) : ""}`), { status: res.status });
   return data;
 }
-const repo = (path) => `/repos/${conf.repo}${path}`;
+/** A path inside the task repository. "." and ".." (also as %2e) are refused, because the browser would resolve them into another repository. */
+const repo = (path) => {
+  if (/(^|[\\/])(\.|%2e){1,2}([\\/?#]|$)/i.test(path)) throw new Error("地址不正确");
+  return `/repos/${conf.repo}${path}`;
+};
 
 function parse(body) {
   const t = (body ?? "").trim();
@@ -352,6 +356,7 @@ function login(app, change) {
     go.disabled = true; go.textContent = "正在连接…"; err.textContent = "";
     try {
       let r = name.value.trim();
+      if (r && !/^[\w-][\w.-]*\/[\w-][\w.-]*$/.test(r)) { more.hidden = false; throw new Error("仓库要写成 用户名/仓库名"); }
       if (!r) r = `${(await api("GET", "/user", undefined, t)).login}/${REPO}`;
       const info = await api("GET", `/repos/${r}`, undefined, t).catch((e) => { if (e.status !== 404) throw e; more.hidden = false; name.value = r; throw new Error(`没有找到仓库 ${r}，请改成你的任务仓库`); });
       if (info.private === false) throw new Error(`${r} 是公开仓库，任何人都能看到任务，请换成私有仓库`);
@@ -404,6 +409,7 @@ async function disablePush(quiet) {
 
 // ───────────── start ─────────────
 function route() {
+  if (location.hash.length > 2 && !/^#\/[A-Za-z0-9]+$/.test(location.hash)) history.replaceState(null, "", location.pathname); // a link may only name a task, never a path
   const n = location.hash.slice(2), next = n && n !== "set" ? n : undefined, moved = next !== thread.n;
   if (n) picked = undefined;
   if (moved) { unclosed = ""; const issue = issues.find((i) => i.number === next); thread = { n: next, issue, list: issue && !issue.comments ? [] : undefined }; }
