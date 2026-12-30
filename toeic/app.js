@@ -247,13 +247,14 @@ function settings(){
   app.innerHTML=`<div class="card"><h1>设置</h1><label>考试日期<input type="date" id="ex" value="${esc(S.exam)}"></label></div>
   <div class="card"><h2>AI 讲解（可选）</h2><p class="dim">填一个兼容 OpenAI 格式的接口，就能对任何一题追问。不填也不影响训练，每题都自带解析。提问时题目内容会发给这个接口；${WEB?'密钥只存在这个浏览器里，只发给这个接口':'密钥加密保存在本机'}。</p>
   <label>接口地址<input id="au" placeholder="https://…/v1" value="${esc(aiUrl||(WEB?api.ai[0]:''))}"></label><label>模型名<input id="am" value="${esc(aiModel||(WEB?api.ai[1]:''))}"></label><label>密钥<input id="ak" type="password" placeholder="${aiUrl?'已保存，不改就留空':''}"></label>
-  <button class="pri" id="as">保存并测试</button> <span id="ar" role="status"></span></div>
+  <button class="pri" id="as">保存并测试</button> ${WEB?'<button id="ax">清除密钥</button> ':''}<span id="ar" role="status"></span></div>
   ${WEB?'':`<div class="card"><h2>两台电脑同步（可选）</h2><p class="dim">通过一个 Gitee 私有仓合并两台电脑的进度，不需要同时开机。不填就只存在本机。没做完的练习不同步，要在同一台做完。令牌加密保存在本机。</p>
   <label>这台电脑的名字（每台不同，用英文，如 home、company）<input id="yd" value="${esc(syn.dev)}"></label><label>私有仓<input id="yr" value="${esc(syn.repo)}"></label><label>Gitee 私人令牌<input id="yk" type="password" placeholder="${syn.on?'已保存，不改就留空':''}"></label>
   <button class="pri" id="ys">保存并同步</button> ${syn.on?'<button id="yn">立即同步</button> <button id="yx">停用同步</button> ':''}<span id="syn" role="status"></span></div>`}
   <div class="card">${WEB?'<h2>进度</h2><p class="dim">只存在这个浏览器里，不和电脑版同步。清除浏览器数据时会一起清掉。</p>':'<h2>进度文件</h2><p class="dim">自动保存在 %LOCALAPPDATA%\\ToeicReading\\state.json，换电脑时复制这个文件即可。</p>'}<p class="dim small">点词释义来自开源词典 ECDICT。</p></div>`;
   $('#ex').onchange=e=>{if(e.target.value){S.exam=e.target.value;save()}};
   if(!WEB)synSettings();
+  else $('#ax').onclick=async()=>{try{const r=await api('/api/ai-config',{method:'POST',body:''});if(!r.ok)throw Error(await r.text()||'清除失败');aiUrl=aiModel='';settings();$('#ar').textContent='密钥已清除。'}catch(e){$('#ar').textContent='没有成功：'+e.message}};
   $('#as').onclick=async()=>{const u=$('#au').value.trim(),o=$('#ar');if(!/^https?:\/\/\S+$/.test(u)||!$('#am').value.trim())return o.textContent='请填写完整的接口地址和模型名。';
     o.textContent='正在测试…';const mo=$('#am').value.trim();
     try{const r=await api('/api/ai-config',{method:'POST',body:u+'\n'+$('#ak').value.trim()+'\n'+mo});if(!r.ok)throw Error(await r.text()||'保存失败');aiUrl=u;aiModel=mo;await askAI([{role:'user',content:'只回复 OK'}]);o.textContent='可以使用了。'}catch(e){o.textContent='没有成功：'+e.message}};

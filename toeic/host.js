@@ -31,7 +31,10 @@ window.webApi=(()=>{
     if(path==='/api/ai')return ask(body);
     if(path==='/api/ai-config'){
       const old=await get('ai')||[];if(method==='GET')return new Response(old[0]?old[0]+'\n'+old[2]:'');
+      if(!body){await put('ai',null);return new Response('ok')} // 清除密钥
       const [u,k,m]=body.split('\n');if(!/^[!-~]*$/.test(k))return new Response('密钥里有非法字符',{status:400});
+      let origin;try{origin=new URL(u).origin}catch{return new Response('接口地址不正确',{status:400})}
+      if(!k&&old[1]&&new URL(old[0]).origin!==origin)return new Response('接口地址换了，请重新填写密钥',{status:400}); // 旧密钥不能发给别的网站
       await put('ai',[u,k||old[1]||'',m]);return new Response('ok');
     }
     return new Response('',{status:404});
